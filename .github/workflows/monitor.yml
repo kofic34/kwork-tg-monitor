@@ -2,9 +2,16 @@ name: Kwork Monitor
 
 on:
   schedule:
-    # Запуск каждые 10 минут (внутри цикла проверки идут каждые 3 минуты)
-    - cron: "*/10 * * * *"
+    # Нечётные минуты каждые 15 минут (обходим пиковую очередь GitHub в :00/:10/:30).
+    # Каждый запуск работает 55 минут в цикле (проверка каждые 3 минуты),
+    # поэтому даже при задержках cron у GitHub проверка идёт непрерывно 24/7.
+    - cron: "3,18,33,48 * * * *"
   workflow_dispatch:
+    inputs:
+      loop_minutes:
+        description: "Длительность цикла в минутах (55 = непрерывный мониторинг, 0 = разовая проверка)"
+        required: false
+        default: "55"
 
 permissions:
   contents: write
@@ -16,7 +23,7 @@ concurrency:
 jobs:
   check-kwork:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 65
 
     steps:
       - name: Checkout repository
@@ -50,14 +57,11 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           KWORK_COOKIE: ${{ secrets.KWORK_COOKIE }}
-        run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            python main.py --loop-minutes 9 --interval-seconds 180
-          else
-            python main.py
-          fi
+          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '55' }}
+        run: python main.py --loop-minutes "$LOOP_MINUTES" --interval-seconds 180
 
       - name: Save seen project IDs
+        if: always()
         run: |
           if git diff --quiet data/seen_ids.json; then
             echo "No new projects to commit."
