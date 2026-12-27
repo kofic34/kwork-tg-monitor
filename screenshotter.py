@@ -10,6 +10,7 @@ from __future__ import annotations
 import html as html_lib
 import io
 import logging
+import os
 from typing import Iterable
 
 from PIL import Image
@@ -340,6 +341,21 @@ class KworkScreenshotter:
             locale="ru-RU",
             user_agent=USER_AGENT,
         )
+        kwork_cookie = os.environ.get("KWORK_COOKIE", "").strip()
+        if kwork_cookie:
+            cookies = []
+            for part in kwork_cookie.split(";"):
+                if "=" in part:
+                    name, val = part.strip().split("=", 1)
+                    if name:
+                        cookies.append({
+                            "name": name.strip(),
+                            "value": val.strip(),
+                            "domain": ".kwork.ru",
+                            "path": "/",
+                        })
+            if cookies:
+                self._context.add_cookies(cookies)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:

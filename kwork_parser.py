@@ -8,9 +8,11 @@ from __future__ import annotations
 import html as html_lib
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
@@ -18,12 +20,15 @@ import requests
 from config import (
     ALLOWED_CATEGORIES,
     ALLOWED_CATEGORY_IDS,
+    MAX_PROJECT_AGE_HOURS,
     MIN_HIRING_PERCENT,
     PAGES_TO_CHECK,
     PRICE_FROM,
     PRICE_TO,
     USER_AGENT,
 )
+
+MSK_TZ = timezone(timedelta(hours=3))
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +55,7 @@ class KworkProject:
     hired_percent: int
     offers_count: int
     time_left: str
+    date_create: str
     date_active: str
     files: list[str]
 
@@ -91,15 +97,17 @@ def _extract_state_data(page_html: str) -> dict[str, Any] | None:
 
 def _build_session() -> requests.Session:
     session = requests.Session()
-    session.headers.update(
-        {
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Accept-Encoding": "gzip, deflate, br",
-            "Referer": "https://kwork.ru/",
-        }
-    )
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Referer": "https://kwork.ru/",
+    }
+    kwork_cookie = os.environ.get("KWORK_COOKIE", "").strip()
+    if kwork_cookie:
+        headers["Cookie"] = kwork_cookie
+    session.headers.update(headers)
     return session
 
 
@@ -159,9 +167,21 @@ def _parse_want(raw: dict[str, Any], cat_map: dict[int, str]) -> KworkProject:
         hired_percent=_parse_int(user_data.get("wants_hired_percent")),
         offers_count=_parse_int(raw.get("kwork_count")),
         time_left=str(raw.get("timeLeft") or ""),
+        date_create=str(raw.get("date_create") or ""),
         date_active=str(raw.get("date_active") or ""),
         files=files,
     )
+
+
+def _is_too_old(date_create: str) -> bool:
+    if MAX_PROJECT_AGE_HOURS is None or not date_create:
+        return False
+    try:
+        created = datetime.strptime(date_create.strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=MSK_TZ)
+        age = datetime.now(MSK_TZ) - created
+        return age > timedelta(hours=MAX_PROJECT_AGE_HOURS)
+    except ValueError:
+        return False
 
 
 def matches_filters(project: KworkProject) -> bool:
@@ -172,6 +192,8 @@ def matches_filters(project: KworkProject) -> bool:
     if PRICE_TO is not None and project.price_limit > PRICE_TO:
         return False
     if MIN_HIRING_PERCENT is not None and project.hired_percent < MIN_HIRING_PERCENT:
+        return False
+    if _is_too_old(project.date_create):
         return False
     return True
 

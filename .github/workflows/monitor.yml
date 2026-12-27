@@ -2,8 +2,8 @@ name: Kwork Monitor
 
 on:
   schedule:
-    # Запуск каждые 5 минут
-    - cron: "*/5 * * * *"
+    # Запуск каждые 10 минут (внутри цикла проверки идут каждые 3 минуты)
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   check-kwork:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -49,7 +49,13 @@ jobs:
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python main.py
+          KWORK_COOKIE: ${{ secrets.KWORK_COOKIE }}
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            python main.py --loop-minutes 9 --interval-seconds 180
+          else
+            python main.py
+          fi
 
       - name: Save seen project IDs
         run: |

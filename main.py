@@ -25,17 +25,7 @@ logging.basicConfig(
 logger = logging.getLogger("kwork_monitor")
 
 
-def run(dry_run: bool = False, dry_limit: int = 2) -> int:
-    bot_token = os.environ.get("TG_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TG_CHAT_ID", "").strip()
-
-    if not dry_run and (not bot_token or not chat_id):
-        logger.error(
-            "Не заданы переменные окружения TG_BOT_TOKEN и/или TG_CHAT_ID. "
-            "Добавь их в GitHub Secrets или локальный .env."
-        )
-        return 1
-
+def run_once(bot_token: str, chat_id: str, dry_run: bool = False, dry_limit: int = 2) -> int:
     seen_ids, is_first_run = load_seen_ids()
     seen_set = set(seen_ids)
     logger.info("Загружено %d ранее отправленных проектов (first_run=%s)", len(seen_ids), is_first_run)
@@ -49,7 +39,7 @@ def run(dry_run: bool = False, dry_limit: int = 2) -> int:
     logger.info("Новых подходящих проектов: %d", len(new_projects))
 
     if not new_projects:
-        logger.info("Новых проектов нет — выходим.")
+        logger.info("Новых проектов нет.")
         return 0
 
     if dry_run:
@@ -106,6 +96,46 @@ def run(dry_run: bool = False, dry_limit: int = 2) -> int:
 
     save_seen_ids(seen_ids)
     logger.info("Готово! Отправлено проектов: %d", sent_count)
+    return sent_count
+
+
+def run(
+    dry_run: bool = False,
+    dry_limit: int = 2,
+    loop_minutes: int = 0,
+    interval_seconds: int = 180,
+) -> int:
+    bot_token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TG_CHAT_ID", "").strip()
+
+    if not dry_run and (not bot_token or not chat_id):
+        logger.error(
+            "Не заданы переменные окружения TG_BOT_TOKEN и/или TG_CHAT_ID. "
+            "Добавь их в GitHub Secrets или локальный .env."
+        )
+        return 1
+
+    if dry_run or loop_minutes <= 0:
+        run_once(bot_token, chat_id, dry_run=dry_run, dry_limit=dry_limit)
+        return 0
+
+    deadline = time.monotonic() + loop_minutes * 60
+    cycle = 0
+    while True:
+        cycle += 1
+        logger.info("=== Цикл проверки #%d ===", cycle)
+        try:
+            run_once(bot_token, chat_id)
+        except Exception as exc:
+            logger.exception("Ошибка в цикле #%d: %s", cycle, exc)
+
+        remaining = deadline - time.monotonic()
+        if remaining < 30:
+            break
+        sleep_for = min(interval_seconds, int(remaining))
+        logger.info("Следующая проверка через %d сек...", sleep_for)
+        time.sleep(sleep_for)
+
     return 0
 
 
@@ -122,8 +152,27 @@ def main() -> None:
         default=2,
         help="Сколько проектов обработать в --dry-run режиме (по умолчанию 2)",
     )
+    parser.add_argument(
+        "--loop-minutes",
+        type=int,
+        default=0,
+        help="Если > 0, крутить проверки в цикле указанное число минут (компенсирует задержки cron GitHub)",
+    )
+    parser.add_argument(
+        "--interval-seconds",
+        type=int,
+        default=180,
+        help="Пауза между проверками в режиме --loop-minutes (по умолчанию 180 сек = 3 мин)",
+    )
     args = parser.parse_args()
-    sys.exit(run(dry_run=args.dry_run, dry_limit=args.limit))
+    sys.exit(
+        run(
+            dry_run=args.dry_run,
+            dry_limit=args.limit,
+            loop_minutes=args.loop_minutes,
+            interval_seconds=args.interval_seconds,
+        )
+    )
 
 
 if __name__ == "__main__":
