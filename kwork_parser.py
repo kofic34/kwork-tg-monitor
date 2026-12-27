@@ -20,11 +20,13 @@ import requests
 from config import (
     ALLOWED_CATEGORIES,
     ALLOWED_CATEGORY_IDS,
+    EXCLUDED_CATEGORY_IDS,
     MAX_PROJECT_AGE_HOURS,
     MIN_HIRING_PERCENT,
     PAGES_TO_CHECK,
     PRICE_FROM,
     PRICE_TO,
+    USE_FAVORITE_RUBRICS,
     USER_AGENT,
 )
 
@@ -112,9 +114,12 @@ def _build_session() -> requests.Session:
 
 
 def _fetch_page_html(session: requests.Session, page_num: int, retries: int = 3) -> str:
-    # c=all отключает авто-фильтр «Любимые рубрики» у авторизованного аккаунта,
-    # чтобы наш скрипт видел все 27 выбранных рубрик целиком.
-    url = f"{PROJECTS_URL}?c=all" if page_num == 1 else f"{PROJECTS_URL}?c=all&page={page_num}"
+    if USE_FAVORITE_RUBRICS:
+        # Вкладка «♥ Любимые» авторизованного аккаунта (https://kwork.ru/projects)
+        url = PROJECTS_URL if page_num == 1 else f"{PROJECTS_URL}?page={page_num}"
+    else:
+        # Вкладка «Все» (?c=all) с локальной фильтрацией по ALLOWED_CATEGORY_IDS
+        url = f"{PROJECTS_URL}?c=all" if page_num == 1 else f"{PROJECTS_URL}?c=all&page={page_num}"
     last_exc: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
@@ -187,7 +192,9 @@ def _is_too_old(date_create: str) -> bool:
 
 
 def matches_filters(project: KworkProject) -> bool:
-    if ALLOWED_CATEGORY_IDS and project.category_id not in ALLOWED_CATEGORY_IDS:
+    if project.category_id in EXCLUDED_CATEGORY_IDS:
+        return False
+    if not USE_FAVORITE_RUBRICS and ALLOWED_CATEGORY_IDS and project.category_id not in ALLOWED_CATEGORY_IDS:
         return False
     if PRICE_FROM is not None and project.price_limit < PRICE_FROM:
         return False
