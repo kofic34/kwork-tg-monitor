@@ -66,11 +66,24 @@ jobs:
             echo "No new projects to commit."
             exit 0
           fi
+          cp data/seen_ids.json /tmp/local_seen.json
+          git checkout -- data/seen_ids.json
+          git pull --rebase origin "${{ github.ref_name }}"
+          python -c "
+          import json
+          from state import save_seen_ids
+          rem = json.loads(open('data/seen_ids.json', encoding='utf-8').read()).get('seen_ids', [])
+          loc = json.loads(open('/tmp/local_seen.json', encoding='utf-8').read()).get('seen_ids', [])
+          save_seen_ids(rem + loc)
+          "
+          if git diff --quiet data/seen_ids.json; then
+            echo "Already up to date with remote."
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/seen_ids.json
           git commit -m "Update seen Kwork projects [skip ci]"
-          git pull --rebase origin "${{ github.ref_name }}"
           git push
 
       - name: Auto-chain next 5.5h shift (if GH_PAT is set)
