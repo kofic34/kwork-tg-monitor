@@ -2,16 +2,15 @@ name: Kwork Monitor
 
 on:
   schedule:
-    # Нечётные минуты каждые 15 минут (обходим пиковую очередь GitHub в :00/:10/:30).
-    # Каждый запуск работает 55 минут в цикле (проверка каждые 3 минуты),
-    # поэтому даже при задержках cron у GitHub проверка идёт непрерывно 24/7.
-    - cron: "3,18,33,48 * * * *"
+    # Раз в час в нечётную минуту (GitHub реже сбрасывает часовой cron, чем каждые 5-15 мин).
+    # Каждый запуск работает 5.5 часов в цикле с проверкой каждые 2 минуты.
+    - cron: "13 * * * *"
   workflow_dispatch:
     inputs:
       loop_minutes:
-        description: "Длительность цикла в минутах (55 = непрерывный мониторинг, 0 = разовая проверка)"
+        description: "Длительность цикла в минутах (330 = 5.5 часов, 0 = разовая проверка)"
         required: false
-        default: "55"
+        default: "330"
 
 permissions:
   contents: write
@@ -23,7 +22,7 @@ concurrency:
 jobs:
   check-kwork:
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 350
 
     steps:
       - name: Checkout repository
@@ -57,8 +56,8 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           KWORK_COOKIE: ${{ secrets.KWORK_COOKIE }}
-          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '55' }}
-        run: python main.py --loop-minutes "$LOOP_MINUTES" --interval-seconds 180
+          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '330' }}
+        run: python main.py --loop-minutes "$LOOP_MINUTES" --interval-seconds 120
 
       - name: Save seen project IDs
         if: always()
@@ -73,3 +72,14 @@ jobs:
           git commit -m "Update seen Kwork projects [skip ci]"
           git pull --rebase origin "${{ github.ref_name }}"
           git push
+
+      - name: Auto-chain next 5.5h shift (if GH_PAT is set)
+        if: always() && env.GH_PAT != ''
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          curl -sS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_PAT" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/monitor.yml/dispatches" \
+            -d '{"ref":"main","inputs":{"loop_minutes":"330"}}'
