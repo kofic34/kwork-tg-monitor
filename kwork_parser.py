@@ -112,7 +112,9 @@ def _build_session() -> requests.Session:
 
 
 def _fetch_page_html(session: requests.Session, page_num: int, retries: int = 3) -> str:
-    url = PROJECTS_URL if page_num == 1 else f"{PROJECTS_URL}?page={page_num}"
+    # c=all отключает авто-фильтр «Любимые рубрики» у авторизованного аккаунта,
+    # чтобы наш скрипт видел все 27 выбранных рубрик целиком.
+    url = f"{PROJECTS_URL}?c=all" if page_num == 1 else f"{PROJECTS_URL}?c=all&page={page_num}"
     last_exc: Exception | None = None
     for attempt in range(1, retries + 1):
         try:

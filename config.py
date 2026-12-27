@@ -58,8 +58,8 @@ PRICE_TO: int | None = None
 MIN_HIRING_PERCENT: int | None = None
 
 # Не присылать старые переоткрытые проекты, созданные раньше чем N часов назад
-# (None = присылать любые, включая поднятые старые)
-MAX_PROJECT_AGE_HOURS: int | None = 72
+# (None = присылать всё, что Kwork вывел в свежие по date_active, 1-в-1 как в приложении)
+MAX_PROJECT_AGE_HOURS: int | None = None
 
 # Сколько страниц биржи проверять за один запуск (12 проектов на странице)
 PAGES_TO_CHECK: int = 3
