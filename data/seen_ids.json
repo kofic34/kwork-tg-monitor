@@ -206,10 +206,21 @@
     3281190,
     3281196,
     3281197,
-    3281202
+    3281202,
+    3281210,
+    3281213,
+    3281215,
+    3281217
   ],
-  "seen_inbox_mids": [],
-  "inbox_initialized": false,
-  "paused": false,
-  "last_update_id": 0
+  "seen_inbox_mids": [
+    412808439,
+    413120941,
+    413501790,
+    413662851,
+    413711771,
+    413711803
+  ],
+  "inbox_initialized": true,
+  "paused": true,
+  "last_update_id": 676856462
 }
