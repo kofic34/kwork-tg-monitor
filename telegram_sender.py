@@ -14,12 +14,14 @@ import time
 
 import requests
 
+from kwork_inbox import InboxMessage
 from kwork_parser import KworkProject
 
 logger = logging.getLogger(__name__)
 
 TELEGRAM_API_BASE = "https://api.telegram.org/bot{token}/{method}"
 MAX_CAPTION_LEN = 1024
+MAX_TEXT_LEN = 4000
 
 
 def _format_rub(amount: int) -> str:
@@ -56,7 +58,7 @@ def build_caption(project: KworkProject, parts_count: int) -> str:
     return caption
 
 
-def _post_with_retry(url: str, data: dict, files: dict, retries: int = 3) -> dict:
+def _post_with_retry(url: str, data: dict, files: dict | None = None, retries: int = 3) -> dict:
     last_error = ""
     for attempt in range(1, retries + 1):
         resp = requests.post(url, data=data, files=files, timeout=40)
@@ -77,12 +79,137 @@ def _post_with_retry(url: str, data: dict, files: dict, retries: int = 3) -> dic
             last_error = str(payload)
         else:
             last_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+            if resp.status_code in (400, 401, 403):
+                break
 
         logger.warning("Ошибка Telegram API (попытка %d/%d): %s", attempt, retries, last_error)
         if attempt < retries:
             time.sleep(2 * attempt)
 
     raise RuntimeError(f"Не удалось отправить сообщение в Telegram: {last_error}")
+
+
+def send_text_message(
+    bot_token: str,
+    chat_id: str,
+    text: str,
+    disable_web_page_preview: bool = True,
+) -> None:
+    url = TELEGRAM_API_BASE.format(token=bot_token, method="sendMessage")
+    if len(text) > MAX_TEXT_LEN:
+        text = text[: MAX_TEXT_LEN - 3] + "..."
+    data = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": "true" if disable_web_page_preview else "false",
+    }
+    _post_with_retry(url, data=data)
+
+
+def send_inbox_message_to_telegram(
+    bot_token: str,
+    chat_id: str,
+    msg: InboxMessage,
+) -> None:
+    sender = html_lib.escape(msg.username)
+    order_badge = " · 🟢 активный заказ" if msg.has_active_order else ""
+    unread_badge = f" (непрочитанных: {msg.unread_count})" if msg.unread_count > 1 else ""
+
+    lines = [
+        f"💬 <b>Новое личное сообщение на Kwork!</b>{unread_badge}",
+        "",
+        f"👤 <b>От:</b> {sender}{order_badge}",
+    ]
+
+    if msg.text:
+        preview = msg.text if len(msg.text) <= 3000 else msg.text[:2997] + "..."
+        lines.append("")
+        lines.append(f"📝 {html_lib.escape(preview)}")
+
+    extras: list[str] = []
+    if msg.files_count:
+        extras.append(f"📎 Прикреплено файлов: {msg.files_count}")
+    if msg.has_voice:
+        extras.append("🎤 Голосовое сообщение")
+    if extras:
+        lines.append("")
+        lines.extend(extras)
+
+    lines.append("")
+    lines.append(f'🔗 <a href="{msg.url}">Ответить в чате Kwork</a>\n{msg.url}')
+    send_text_message(bot_token, chat_id, "\n".join(lines), disable_web_page_preview=True)
+
+
+def register_bot_commands(bot_token: str) -> None:
+    """
+    Регистрирует кнопки меню команд (/start, /stop, /status) в Telegram.
+    """
+    url = TELEGRAM_API_BASE.format(token=bot_token, method="setMyCommands")
+    commands = [
+        {"command": "start", "description": "Включить заказы и прислать 5 последних"},
+        {"command": "stop", "description": "Приостановить рассылку заказов с биржи"},
+        {"command": "status", "description": "Показать статус бота"},
+    ]
+    try:
+        requests.post(url, data={"commands": json.dumps(commands, ensure_ascii=False)}, timeout=15)
+    except requests.RequestException as exc:
+        logger.debug("Не удалось зарегистрировать команды бота: %s", exc)
+
+
+def fetch_tg_commands(
+    bot_token: str,
+    allowed_chat_id: str,
+    last_update_id: int,
+) -> tuple[list[str], int]:
+    """
+    Читает новые команды из Telegram (/start, /stop, /status, старт, стоп, статус)
+    только от владельца (allowed_chat_id).
+    Возвращает (список_нормализованных_команд, новый_last_update_id).
+    """
+    url = TELEGRAM_API_BASE.format(token=bot_token, method="getUpdates")
+    params: dict[str, str | int] = {"timeout": 0, "limit": 50}
+    if last_update_id > 0:
+        params["offset"] = last_update_id + 1
+
+    try:
+        resp = requests.get(url, params=params, timeout=15)
+        if not resp.ok:
+            return [], last_update_id
+        payload = resp.json()
+        if not payload.get("ok"):
+            return [], last_update_id
+    except requests.RequestException as exc:
+        logger.debug("Ошибка getUpdates: %s", exc)
+        return [], last_update_id
+
+    commands: list[str] = []
+    new_last = last_update_id
+
+    for upd in payload.get("result") or []:
+        uid = int(upd.get("update_id") or 0)
+        if uid > new_last:
+            new_last = uid
+
+        msg = upd.get("message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id") or "")
+        if chat_id != str(allowed_chat_id):
+            continue
+
+        raw_text = str(msg.get("text") or "").strip().lower()
+        if not raw_text:
+            continue
+
+        # Убираем суффикс @botname, если команда пришла как /start@bot
+        token = raw_text.split()[0].split("@")[0]
+        if token in ("/start", "старт", "start"):
+            commands.append("start")
+        elif token in ("/stop", "стоп", "stop"):
+            commands.append("stop")
+        elif token in ("/status", "статус", "status"):
+            commands.append("status")
+
+    return commands, new_last
 
 
 def send_project_to_telegram(

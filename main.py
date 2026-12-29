@@ -1,6 +1,11 @@
 """
-Точка входа для монитора Kwork -> Telegram.
-Запускается по расписанию в GitHub Actions каждые 5 минут (или локально).
+Точка входа для монитора Kwork -> Telegram:
+1. Новые заказы с биржи (вкладка «♥ Любимые») — со скриншотами, ценой, % найма и ссылкой.
+2. Входящие личные сообщения на Kwork (/inbox) — проверка каждую минуту, мгновенное уведомление в TG.
+3. Команды управления прямо в Telegram:
+   - /stop (или «стоп») — приостановить рассылку заказов с биржи (личные сообщения продолжают приходить);
+   - /start (или «старт») — возобновить рассылку и сразу прислать 5 последних заказов;
+   - /status (или «статус») — показать текущее состояние бота.
 """
 
 from __future__ import annotations
@@ -12,11 +17,26 @@ import sys
 import time
 from pathlib import Path
 
-from config import INITIAL_SEND_LIMIT, MAX_SEND_PER_RUN, PAGES_TO_CHECK
-from kwork_parser import fetch_matching_projects
+from config import (
+    INBOX_CHECK_INTERVAL_SECONDS,
+    INITIAL_SEND_LIMIT,
+    MAX_SEND_PER_RUN,
+    PAGES_TO_CHECK,
+    START_SEND_LIMIT,
+    TG_POLL_INTERVAL_SECONDS,
+)
+from kwork_inbox import fetch_incoming_messages
+from kwork_parser import KworkProject, fetch_matching_projects
 from screenshotter import KworkScreenshotter, save_debug_slices
-from state import load_seen_ids, save_seen_ids
-from telegram_sender import build_caption, send_project_to_telegram
+from state import BotState, load_state, save_state
+from telegram_sender import (
+    build_caption,
+    fetch_tg_commands,
+    register_bot_commands,
+    send_inbox_message_to_telegram,
+    send_project_to_telegram,
+    send_text_message,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,58 +45,21 @@ logging.basicConfig(
 logger = logging.getLogger("kwork_monitor")
 
 
-def run_once(bot_token: str, chat_id: str, dry_run: bool = False, dry_limit: int = 2) -> int:
-    seen_ids, is_first_run = load_seen_ids()
-    seen_set = set(seen_ids)
-    logger.info("Загружено %d ранее отправленных проектов (first_run=%s)", len(seen_ids), is_first_run)
-
-    projects = fetch_matching_projects(pages=PAGES_TO_CHECK)
-    if not projects:
-        logger.info("Подходящих проектов не найдено.")
+def _send_projects_batch(
+    bot_token: str,
+    chat_id: str,
+    projects_to_send: list[KworkProject],
+    state: BotState,
+) -> int:
+    if not projects_to_send:
         return 0
 
-    new_projects = [p for p in projects if p.id not in seen_set]
-    logger.info("Новых подходящих проектов: %d", len(new_projects))
-
-    if not new_projects:
-        logger.info("Новых проектов нет.")
-        return 0
-
-    if dry_run:
-        to_process = new_projects[:dry_limit]
-        out_dir = Path("screenshots")
-        out_dir.mkdir(exist_ok=True)
-        with KworkScreenshotter() as shotter:
-            for project in to_process:
-                slices = shotter.capture_project(project)
-                saved = save_debug_slices(slices, str(out_dir / f"project_{project.id}"))
-                logger.info("DRY RUN: проект #%d -> %d скрин(ов): %s", project.id, len(saved), saved)
-                print("\n--- CAPTION ---")
-                print(build_caption(project, len(slices)))
-                print("---------------\n")
-        return 0
-
-    # При самом первом запуске отправляем только INITIAL_SEND_LIMIT самых свежих,
-    # а остальные найденные помечаем как просмотренные, чтобы не заспамить личку.
-    if is_first_run:
-        to_send = new_projects[:INITIAL_SEND_LIMIT]
-        skipped_initial = new_projects[INITIAL_SEND_LIMIT:]
-        for p in skipped_initial:
-            seen_ids.append(p.id)
-        logger.info(
-            "Первый запуск: отправлю %d свежих проектов, %d старых помечу как просмотренные",
-            len(to_send),
-            len(skipped_initial),
-        )
-    else:
-        to_send = new_projects[:MAX_SEND_PER_RUN]
-
-    # Отправляем от более старого к самому новому, чтобы в Telegram самые свежие были внизу
-    to_send = list(reversed(to_send))
-
+    # Отправляем от более старого к самому свежему, чтобы самый новый был внизу чата
+    ordered = list(reversed(projects_to_send))
     sent_count = 0
+
     with KworkScreenshotter() as shotter:
-        for idx, project in enumerate(to_send):
+        for idx, project in enumerate(ordered):
             try:
                 logger.info("Снимаю скриншот проекта #%d: %s", project.id, project.title)
                 slices = shotter.capture_project(project)
@@ -86,55 +69,261 @@ def run_once(bot_token: str, chat_id: str, dry_run: bool = False, dry_limit: int
                     len(slices),
                 )
                 send_project_to_telegram(bot_token, chat_id, project, slices)
-                seen_ids.append(project.id)
+                state.seen_ids.append(project.id)
                 sent_count += 1
-                # Небольшая пауза между отдельными проектами, чтобы Telegram не путал порядок
-                if idx < len(to_send) - 1:
+                if idx < len(ordered) - 1:
                     time.sleep(1.5)
             except Exception as exc:
                 logger.exception("Ошибка при обработке проекта #%d: %s", project.id, exc)
 
-    save_seen_ids(seen_ids)
-    logger.info("Готово! Отправлено проектов: %d", sent_count)
     return sent_count
+
+
+def check_projects(
+    bot_token: str,
+    chat_id: str,
+    state: BotState,
+    force_latest_count: int | None = None,
+) -> int:
+    projects = fetch_matching_projects(pages=PAGES_TO_CHECK)
+    if not projects:
+        logger.info("Подходящих проектов не найдено.")
+        return 0
+
+    if force_latest_count is not None:
+        to_send = projects[:force_latest_count]
+        sent = _send_projects_batch(bot_token, chat_id, to_send, state)
+        # Помечаем все текущие просмотренными, чтобы сразу после /start не пришли дубли
+        for p in projects:
+            state.seen_ids.append(p.id)
+        save_state(state)
+        logger.info("По команде /start отправлено %d последних проектов.", sent)
+        return sent
+
+    seen_set = set(state.seen_ids)
+    new_projects = [p for p in projects if p.id not in seen_set]
+    logger.info("Новых подходящих проектов: %d", len(new_projects))
+    if not new_projects:
+        return 0
+
+    if state.is_first_run:
+        to_send = new_projects[:INITIAL_SEND_LIMIT]
+        for p in new_projects[INITIAL_SEND_LIMIT:]:
+            state.seen_ids.append(p.id)
+        state.is_first_run = False
+    else:
+        to_send = new_projects[:MAX_SEND_PER_RUN]
+
+    sent = _send_projects_batch(bot_token, chat_id, to_send, state)
+    save_state(state)
+    logger.info("Готово! Отправлено проектов: %d", sent)
+    return sent
+
+
+def check_inbox(bot_token: str, chat_id: str, state: BotState) -> int:
+    """
+    Проверяет входящие личные сообщения на Kwork (/inbox) и шлёт новые в Telegram.
+    Работает всегда (даже когда заказы с биржи поставлены на паузу через /stop).
+    """
+    incoming = fetch_incoming_messages()
+    if not incoming:
+        if not state.inbox_initialized:
+            state.inbox_initialized = True
+            save_state(state)
+        return 0
+
+    seen_set = set(state.seen_inbox_mids)
+
+    if not state.inbox_initialized:
+        # При первом запуске функции входящих: старые прочитанные помечаем как виденные,
+        # а если прямо сейчас есть непрочитанные — сразу отправляем их!
+        to_send = [m for m in incoming if m.unread_count > 0]
+        for m in incoming:
+            if m.unread_count == 0:
+                state.seen_inbox_mids.append(m.mid)
+        state.inbox_initialized = True
+    else:
+        to_send = [m for m in incoming if m.mid not in seen_set]
+
+    if not to_send:
+        save_state(state)
+        return 0
+
+    sent = 0
+    for idx, msg in enumerate(to_send):
+        try:
+            logger.info("Новое личное сообщение от %s (MID=%d)", msg.username, msg.mid)
+            send_inbox_message_to_telegram(bot_token, chat_id, msg)
+            state.seen_inbox_mids.append(msg.mid)
+            sent += 1
+            if idx < len(to_send) - 1:
+                time.sleep(1.0)
+        except Exception as exc:
+            logger.exception("Ошибка отправки личного сообщения MID=%d: %s", msg.mid, exc)
+
+    save_state(state)
+    logger.info("Отправлено личных сообщений с Kwork: %d", sent)
+    return sent
+
+
+def process_commands(bot_token: str, chat_id: str, state: BotState) -> bool:
+    """
+    Опрашивает новые команды (/start, /stop, /status) от владельца.
+    Возвращает True, если была обработана команда /start (чтобы сбросить таймер проверки заказов).
+    """
+    commands, new_uid = fetch_tg_commands(bot_token, chat_id, state.last_update_id)
+    if new_uid != state.last_update_id:
+        state.last_update_id = new_uid
+        save_state(state)
+
+    if not commands:
+        return False
+
+    restarted = False
+    for cmd in commands:
+        if cmd == "stop":
+            state.paused = True
+            save_state(state)
+            logger.info("Получена команда /stop — рассылка заказов приостановлена.")
+            send_text_message(
+                bot_token,
+                chat_id,
+                "⏸ <b>Рассылка заказов с биржи остановлена.</b>\n"
+                "💬 Личные сообщения из чата Kwork продолжают приходить.\n\n"
+                "Чтобы снова включить заказы (и получить 5 последних), отправь /start",
+            )
+        elif cmd == "start":
+            state.paused = False
+            save_state(state)
+            logger.info("Получена команда /start — возобновляю и отправляю %d последних заказов.", START_SEND_LIMIT)
+            send_text_message(
+                bot_token,
+                chat_id,
+                f"▶️ <b>Рассылка заказов включена!</b> Отправляю {START_SEND_LIMIT} последних заказов с биржи...",
+            )
+            try:
+                check_projects(bot_token, chat_id, state, force_latest_count=START_SEND_LIMIT)
+            except Exception as exc:
+                logger.exception("Ошибка при отправке последних заказов по /start: %s", exc)
+            restarted = True
+        elif cmd == "status":
+            orders_status = "⏸ на паузе (/start чтобы включить)" if state.paused else "✅ активна (каждые 2 мин)"
+            send_text_message(
+                bot_token,
+                chat_id,
+                f"🤖 <b>Статус Kwork-бота:</b>\n\n"
+                f"📋 Заказы с биржи: {orders_status}\n"
+                f"💬 Личные сообщения Kwork: ✅ активны (каждую 1 мин)\n"
+                f"📦 Отслежено проектов: {len(state.seen_ids)}",
+            )
+
+    return restarted
+
+
+def run_dry(dry_limit: int = 2) -> int:
+    projects = fetch_matching_projects(pages=PAGES_TO_CHECK)
+    if not projects:
+        logger.info("Подходящих проектов не найдено.")
+        return 0
+
+    out_dir = Path("screenshots")
+    out_dir.mkdir(exist_ok=True)
+    with KworkScreenshotter() as shotter:
+        for project in projects[:dry_limit]:
+            slices = shotter.capture_project(project)
+            saved = save_debug_slices(slices, str(out_dir / f"project_{project.id}"))
+            logger.info("DRY RUN: проект #%d -> %d скрин(ов): %s", project.id, len(saved), saved)
+            print("\n--- CAPTION ---")
+            print(build_caption(project, len(slices)))
+            print("---------------\n")
+    return 0
 
 
 def run(
     dry_run: bool = False,
     dry_limit: int = 2,
     loop_minutes: int = 0,
-    interval_seconds: int = 180,
+    interval_seconds: int = 120,
 ) -> int:
+    if dry_run:
+        return run_dry(dry_limit=dry_limit)
+
     bot_token = os.environ.get("TG_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TG_CHAT_ID", "").strip()
-
-    if not dry_run and (not bot_token or not chat_id):
-        logger.error(
-            "Не заданы переменные окружения TG_BOT_TOKEN и/или TG_CHAT_ID. "
-            "Добавь их в GitHub Secrets или локальный .env."
-        )
+    if not bot_token or not chat_id:
+        logger.error("Не заданы переменные окружения TG_BOT_TOKEN и/или TG_CHAT_ID.")
         return 1
 
-    if dry_run or loop_minutes <= 0:
-        run_once(bot_token, chat_id, dry_run=dry_run, dry_limit=dry_limit)
+    register_bot_commands(bot_token)
+    state = load_state()
+    if state.last_update_id == 0:
+        # Один раз при самом первом старте с командами сдвигаем offset,
+        # чтобы не сработали старые сообщения до обновления бота.
+        _, initial_uid = fetch_tg_commands(bot_token, chat_id, 0)
+        if initial_uid > 0:
+            state.last_update_id = initial_uid
+            save_state(state)
+    logger.info(
+        "Старт: seen_ids=%d, seen_inbox=%d, paused=%s, last_update_id=%d",
+        len(state.seen_ids),
+        len(state.seen_inbox_mids),
+        state.paused,
+        state.last_update_id,
+    )
+
+    if loop_minutes <= 0:
+        restarted = process_commands(bot_token, chat_id, state)
+        check_inbox(bot_token, chat_id, state)
+        if not state.paused and not restarted:
+            check_projects(bot_token, chat_id, state)
         return 0
 
     deadline = time.monotonic() + loop_minutes * 60
+    next_projects_at = 0.0
+    next_inbox_at = 0.0
     cycle = 0
-    while True:
-        cycle += 1
-        logger.info("=== Цикл проверки #%d ===", cycle)
-        try:
-            run_once(bot_token, chat_id)
-        except Exception as exc:
-            logger.exception("Ошибка в цикле #%d: %s", cycle, exc)
 
-        remaining = deadline - time.monotonic()
-        if remaining < 30:
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
             break
-        sleep_for = min(interval_seconds, int(remaining))
-        logger.info("Следующая проверка через %d сек...", sleep_for)
-        time.sleep(sleep_for)
+
+        # 1. Быстрая обработка команд (/start, /stop, /status)
+        try:
+            restarted = process_commands(bot_token, chat_id, state)
+            if restarted:
+                next_projects_at = time.monotonic() + interval_seconds
+        except Exception as exc:
+            logger.exception("Ошибка обработки команд Telegram: %s", exc)
+
+        # 2. Проверка входящих личных сообщений на Kwork (каждую минуту)
+        now = time.monotonic()
+        if now >= next_inbox_at:
+            try:
+                check_inbox(bot_token, chat_id, state)
+            except Exception as exc:
+                logger.exception("Ошибка проверки входящих сообщений Kwork: %s", exc)
+            next_inbox_at = time.monotonic() + INBOX_CHECK_INTERVAL_SECONDS
+
+        # 3. Проверка новых заказов на бирже (каждые 2 минуты, если не на паузе)
+        now = time.monotonic()
+        if now >= next_projects_at:
+            cycle += 1
+            if state.paused:
+                logger.info("Цикл #%d: заказы на паузе (/stop), пропускаю биржу.", cycle)
+            else:
+                logger.info("=== Цикл проверки биржи #%d ===", cycle)
+                try:
+                    check_projects(bot_token, chat_id, state)
+                except Exception as exc:
+                    logger.exception("Ошибка в цикле биржи #%d: %s", cycle, exc)
+            next_projects_at = time.monotonic() + interval_seconds
+
+        # 4. Спим короткими шагами по 5 сек, чтобы команды /stop и /start срабатывали почти мгновенно
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(TG_POLL_INTERVAL_SECONDS, remaining))
 
     return 0
 
@@ -156,13 +345,13 @@ def main() -> None:
         "--loop-minutes",
         type=int,
         default=0,
-        help="Если > 0, крутить проверки в цикле указанное число минут (компенсирует задержки cron GitHub)",
+        help="Если > 0, крутить проверки в цикле указанное число минут",
     )
     parser.add_argument(
         "--interval-seconds",
         type=int,
-        default=180,
-        help="Пауза между проверками в режиме --loop-minutes (по умолчанию 180 сек = 3 мин)",
+        default=120,
+        help="Интервал проверки биржи в секундах (по умолчанию 120 сек = 2 мин)",
     )
     args = parser.parse_args()
     sys.exit(

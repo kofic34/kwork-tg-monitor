@@ -70,11 +70,10 @@ jobs:
           git checkout -- data/seen_ids.json
           git pull --rebase origin "${{ github.ref_name }}"
           python -c "
-          import json
-          from state import save_seen_ids
-          rem = json.loads(open('data/seen_ids.json', encoding='utf-8').read()).get('seen_ids', [])
-          loc = json.loads(open('/tmp/local_seen.json', encoding='utf-8').read()).get('seen_ids', [])
-          save_seen_ids(rem + loc)
+          from state import load_state, merge_states, save_state
+          remote_st = load_state('data/seen_ids.json')
+          local_st = load_state('/tmp/local_seen.json')
+          save_state(merge_states(remote_st, local_st), 'data/seen_ids.json')
           "
           if git diff --quiet data/seen_ids.json; then
             echo "Already up to date with remote."

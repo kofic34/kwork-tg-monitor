@@ -78,6 +78,15 @@ PAGES_TO_CHECK: int = 3
 # чтобы сразу увидеть работу бота и не получить 30+ старых заказов разом
 INITIAL_SEND_LIMIT: int = 3
 
+# Сколько последних заказов отправить сразу после команды /start
+START_SEND_LIMIT: int = 5
+
+# Как часто проверять личные сообщения (входящие) на Kwork (в секундах)
+INBOX_CHECK_INTERVAL_SECONDS: int = 60
+
+# Как часто опрашивать команды Telegram (/start, /stop, /status) внутри паузы (в секундах)
+TG_POLL_INTERVAL_SECONDS: int = 5
+
 # Максимум отправок за один 5-минутный цикл (защита от спама)
 MAX_SEND_PER_RUN: int = 15
 
