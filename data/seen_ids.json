@@ -212,14 +212,17 @@
     3281215,
     3281217
   ],
+  "seen_vip_ids": [],
   "seen_inbox_mids": [
     412808439,
     413120941,
     413501790,
     413662851,
     413711771,
-    413711803
+    413711803,
+    413714785
   ],
+  "known_contacts": [],
   "inbox_initialized": true,
   "paused": true,
   "last_update_id": 676856462
