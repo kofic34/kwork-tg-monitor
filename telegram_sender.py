@@ -14,6 +14,7 @@ import time
 
 import requests
 
+from email_monitor import KworkEmail
 from kwork_inbox import InboxMessage
 from kwork_parser import KworkProject
 
@@ -156,6 +157,33 @@ def send_inbox_message_to_telegram(
 
     lines.append("")
     lines.append(f'🔗 <a href="{msg.url}">Ответить в чате Kwork</a>\n{msg.url}')
+    send_text_message(bot_token, chat_id, "\n".join(lines), disable_web_page_preview=True)
+
+
+def send_kwork_email_to_telegram(
+    bot_token: str,
+    chat_id: str,
+    mail: KworkEmail,
+) -> None:
+    if mail.is_invite:
+        header = "🎁🔥 <b>ПРИГЛАШЕНИЕ НА ПРОЕКТ БЕЗ КОННЕКТОВ! (из почты)</b> 🔥🎁"
+    else:
+        header = "📧 <b>Новое письмо от Kwork (из почты)</b>"
+
+    lines = [
+        header,
+        "",
+        f"📌 <b>Тема:</b> {html_lib.escape(mail.subject)}",
+    ]
+    if mail.body_preview:
+        preview = mail.body_preview if len(mail.body_preview) <= 1400 else mail.body_preview[:1397] + "..."
+        lines.append("")
+        lines.append(html_lib.escape(preview))
+    if mail.links:
+        lines.append("")
+        for url in mail.links:
+            lines.append(f"🔗 {url}")
+
     send_text_message(bot_token, chat_id, "\n".join(lines), disable_web_page_preview=True)
 
 

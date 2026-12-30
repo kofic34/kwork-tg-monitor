@@ -25,10 +25,12 @@ class BotState:
     seen_ids: list[int] = field(default_factory=list)
     seen_vip_ids: list[int] = field(default_factory=list)
     seen_inbox_mids: list[int] = field(default_factory=list)
+    seen_email_uids: list[int] = field(default_factory=list)
     known_contacts: list[str] = field(default_factory=list)
     banned_words: list[str] = field(default_factory=list)
     banned_users: list[str] = field(default_factory=list)
     inbox_initialized: bool = False
+    email_initialized: bool = False
     paused: bool = False
     last_update_id: int = 0
     is_first_run: bool = False
@@ -68,6 +70,7 @@ def load_state(path: str = STATE_FILE) -> BotState:
         seen_ids = [int(x) for x in data.get("seen_ids", [])]
         seen_vip_ids = [int(x) for x in data.get("seen_vip_ids", [])]
         seen_inbox = [int(x) for x in data.get("seen_inbox_mids", [])]
+        seen_email = [int(x) for x in data.get("seen_email_uids", [])]
         known_contacts = _dedupe_strings(data.get("known_contacts", []), strip_at=True)
         banned_words = _dedupe_strings(data.get("banned_words", []), limit=500)
         banned_users = _dedupe_strings(data.get("banned_users", []), limit=500, strip_at=True)
@@ -75,10 +78,12 @@ def load_state(path: str = STATE_FILE) -> BotState:
             seen_ids=seen_ids,
             seen_vip_ids=seen_vip_ids,
             seen_inbox_mids=seen_inbox,
+            seen_email_uids=seen_email,
             known_contacts=known_contacts,
             banned_words=banned_words,
             banned_users=banned_users,
             inbox_initialized=bool(data.get("inbox_initialized", False)),
+            email_initialized=bool(data.get("email_initialized", False)),
             paused=bool(data.get("paused", False)),
             last_update_id=int(data.get("last_update_id", 0)),
             is_first_run=len(seen_ids) == 0,
@@ -92,10 +97,12 @@ def save_state(state: BotState, path: str = STATE_FILE) -> None:
         "seen_ids": _dedupe_tail(state.seen_ids, MAX_SEEN_IDS),
         "seen_vip_ids": _dedupe_tail(state.seen_vip_ids, MAX_SEEN_IDS),
         "seen_inbox_mids": _dedupe_tail(state.seen_inbox_mids, MAX_SEEN_IDS),
+        "seen_email_uids": _dedupe_tail(state.seen_email_uids, MAX_SEEN_IDS),
         "known_contacts": _dedupe_strings(state.known_contacts, strip_at=True),
         "banned_words": _dedupe_strings(state.banned_words, limit=500),
         "banned_users": _dedupe_strings(state.banned_users, limit=500, strip_at=True),
         "inbox_initialized": state.inbox_initialized,
+        "email_initialized": state.email_initialized,
         "paused": state.paused,
         "last_update_id": state.last_update_id,
     }
@@ -118,10 +125,12 @@ def merge_states(remote: BotState, local: BotState) -> BotState:
         seen_ids=_dedupe_tail(remote.seen_ids + local.seen_ids, MAX_SEEN_IDS),
         seen_vip_ids=_dedupe_tail(remote.seen_vip_ids + local.seen_vip_ids, MAX_SEEN_IDS),
         seen_inbox_mids=_dedupe_tail(remote.seen_inbox_mids + local.seen_inbox_mids, MAX_SEEN_IDS),
+        seen_email_uids=_dedupe_tail(remote.seen_email_uids + local.seen_email_uids, MAX_SEEN_IDS),
         known_contacts=_dedupe_strings(remote.known_contacts + local.known_contacts, strip_at=True),
         banned_words=_dedupe_strings(local.banned_words if local_newer else remote.banned_words, limit=500),
         banned_users=_dedupe_strings(local.banned_users if local_newer else remote.banned_users, limit=500, strip_at=True),
         inbox_initialized=remote.inbox_initialized or local.inbox_initialized,
+        email_initialized=remote.email_initialized or local.email_initialized,
         paused=local.paused if local_newer else remote.paused,
         last_update_id=max(remote.last_update_id, local.last_update_id),
         is_first_run=False,

@@ -30,6 +30,7 @@ from config import (
     START_SEND_LIMIT,
     TG_POLL_INTERVAL_SECONDS,
 )
+from email_monitor import fetch_kwork_emails, is_email_configured
 from kwork_inbox import fetch_inbox_snapshot
 from kwork_parser import KworkProject, fetch_all_projects, fetch_matching_projects
 from screenshotter import KworkScreenshotter, save_debug_slices
@@ -39,6 +40,7 @@ from telegram_sender import (
     fetch_tg_commands,
     register_bot_commands,
     send_inbox_message_to_telegram,
+    send_kwork_email_to_telegram,
     send_project_to_telegram,
     send_text_message,
 )
@@ -273,6 +275,54 @@ def check_inbox(bot_token: str, chat_id: str, state: BotState) -> int:
     return sent
 
 
+def check_email(bot_token: str, chat_id: str, state: BotState) -> int:
+    """
+    Проверяет Gmail (IMAP) на письма от kwork.ru (приглашения на проекты без коннектов
+    и важные уведомления). Работает всегда (даже при /stop).
+    """
+    if not is_email_configured():
+        return 0
+
+    emails = fetch_kwork_emails()
+    if not emails:
+        if not state.email_initialized:
+            state.email_initialized = True
+            save_state(state)
+        return 0
+
+    seen_set = set(state.seen_email_uids)
+    if not state.email_initialized:
+        # При первом подключении почты старые прочитанные помечаем виденными,
+        # а непрочитанные приглашения отправляем сразу!
+        to_send = [m for m in emails if m.is_unseen and m.is_invite]
+        for m in emails:
+            if not (m.is_unseen and m.is_invite):
+                state.seen_email_uids.append(m.uid)
+        state.email_initialized = True
+    else:
+        to_send = [m for m in emails if m.uid not in seen_set]
+
+    if not to_send:
+        save_state(state)
+        return 0
+
+    sent = 0
+    for idx, mail in enumerate(to_send):
+        try:
+            logger.info("Новое письмо Kwork (UID=%d, invite=%s): %s", mail.uid, mail.is_invite, mail.subject)
+            send_kwork_email_to_telegram(bot_token, chat_id, mail)
+            state.seen_email_uids.append(mail.uid)
+            sent += 1
+            if idx < len(to_send) - 1:
+                time.sleep(1.0)
+        except Exception as exc:
+            logger.exception("Ошибка отправки письма UID=%d: %s", mail.uid, exc)
+
+    save_state(state)
+    logger.info("Отправлено писем Kwork из почты: %d", sent)
+    return sent
+
+
 def process_commands(bot_token: str, chat_id: str, state: BotState) -> bool:
     """
     Опрашивает новые команды (/start, /stop, /status) от владельца.
@@ -403,6 +453,7 @@ def process_commands(bot_token: str, chat_id: str, state: BotState) -> bool:
             )
         elif cmd == "status":
             orders_status = "⏸ на паузе (/start чтобы включить)" if state.paused else "✅ активна (каждые 2 мин)"
+            email_status = "✅ активна (каждую 1 мин)" if is_email_configured() else "⚠️ не подключена (добавь GMAIL_USER и GMAIL_APP_PASSWORD)"
             send_text_message(
                 bot_token,
                 chat_id,
@@ -410,6 +461,7 @@ def process_commands(bot_token: str, chat_id: str, state: BotState) -> bool:
                 f"📋 Обычные заказы с биржи: {orders_status}\n"
                 f"⭐ Радар знакомых клиентов: ✅ активен всегда (контактов из лички: <b>{len(state.known_contacts)}</b>)\n"
                 f"💬 Личные сообщения Kwork: ✅ активны всегда (каждую 1 мин)\n"
+                f"📧 Почта Kwork (приглашения без коннектов): {email_status}\n"
                 f"🚫 Чёрный список: <b>{len(state.banned_words)}</b> стоп-слов, <b>{len(state.banned_users)}</b> заказчиков (/banlist)\n"
                 f"📦 Отслежено проектов: {len(state.seen_ids)}",
             )
@@ -470,6 +522,7 @@ def run(
     if loop_minutes <= 0:
         restarted = process_commands(bot_token, chat_id, state)
         check_inbox(bot_token, chat_id, state)
+        check_email(bot_token, chat_id, state)
         check_vip_projects(bot_token, chat_id, state)
         if not state.paused and not restarted:
             check_projects(bot_token, chat_id, state)
@@ -493,13 +546,17 @@ def run(
         except Exception as exc:
             logger.exception("Ошибка обработки команд Telegram: %s", exc)
 
-        # 2. Проверка входящих личных сообщений и обновление списка контактов (каждую минуту)
+        # 2. Проверка входящих личных сообщений, контактов и почты Gmail (каждую минуту)
         now = time.monotonic()
         if now >= next_inbox_at:
             try:
                 check_inbox(bot_token, chat_id, state)
             except Exception as exc:
                 logger.exception("Ошибка проверки входящих сообщений Kwork: %s", exc)
+            try:
+                check_email(bot_token, chat_id, state)
+            except Exception as exc:
+                logger.exception("Ошибка проверки почты Kwork: %s", exc)
             next_inbox_at = time.monotonic() + INBOX_CHECK_INTERVAL_SECONDS
 
         # 3. Проверка биржи: сначала VIP-радар (всегда!), затем обычные заказы (если не /stop)
