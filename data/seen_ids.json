@@ -210,9 +210,15 @@
     3281210,
     3281213,
     3281215,
-    3281217
+    3281217,
+    3271929,
+    3261663
   ],
-  "seen_vip_ids": [],
+  "seen_vip_ids": [
+    3271929,
+    3261663,
+    2238661
+  ],
   "seen_inbox_mids": [
     412808439,
     413120941,
@@ -222,7 +228,34 @@
     413711803,
     413714785
   ],
-  "known_contacts": [],
+  "known_contacts": [
+    "alex02020202",
+    "aliens999",
+    "cdgames7",
+    "credos86",
+    "eurosoft",
+    "evgeniyseverov95",
+    "gts2kk",
+    "inboxregmail",
+    "infoexpert",
+    "mangobone",
+    "mistervolshebnik",
+    "moscowopros",
+    "n38283444",
+    "nextcoin",
+    "norainjo",
+    "qcroad",
+    "richardblackwidow",
+    "s_dorogin",
+    "segamegago",
+    "ss_room",
+    "taxij",
+    "v5093075",
+    "valpotapov",
+    "zakon1127"
+  ],
+  "banned_words": [],
+  "banned_users": [],
   "inbox_initialized": true,
   "paused": true,
   "last_update_id": 676856462
