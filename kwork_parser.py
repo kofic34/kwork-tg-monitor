@@ -113,12 +113,17 @@ def _build_session() -> requests.Session:
     return session
 
 
-def _fetch_page_html(session: requests.Session, page_num: int, retries: int = 3) -> str:
-    if USE_FAVORITE_RUBRICS:
+def _fetch_page_html(
+    session: requests.Session,
+    page_num: int,
+    retries: int = 3,
+    force_all: bool = False,
+) -> str:
+    if USE_FAVORITE_RUBRICS and not force_all:
         # Вкладка «♥ Любимые» авторизованного аккаунта (https://kwork.ru/projects)
         url = PROJECTS_URL if page_num == 1 else f"{PROJECTS_URL}?page={page_num}"
     else:
-        # Вкладка «Все» (?c=all) с локальной фильтрацией по ALLOWED_CATEGORY_IDS
+        # Вкладка «Все» (?c=all)
         url = f"{PROJECTS_URL}?c=all" if page_num == 1 else f"{PROJECTS_URL}?c=all&page={page_num}"
     last_exc: Exception | None = None
     for attempt in range(1, retries + 1):
@@ -244,3 +249,36 @@ def fetch_matching_projects(pages: int = PAGES_TO_CHECK) -> list[KworkProject]:
 
     logger.info("После фильтрации по рубрикам/цене подходит: %d проектов", len(matched))
     return matched
+
+
+def fetch_all_projects(pages: int = PAGES_TO_CHECK) -> list[KworkProject]:
+    """
+    Загружает первые `pages` страниц ОБЩЕЙ биржи (?c=all) без фильтрации по рубрикам/цене.
+    Используется для VIP-радара (поиска новых заказов от клиентов из открытой лички).
+    """
+    session = _build_session()
+    seen_in_run: set[int] = set()
+    all_projects: list[KworkProject] = []
+    cat_map: dict[int, str] = dict(ALLOWED_CATEGORIES)
+
+    for page_num in range(1, pages + 1):
+        page_html = _fetch_page_html(session, page_num, force_all=True)
+        state_data = _extract_state_data(page_html)
+        if not state_data:
+            continue
+
+        if page_num == 1:
+            cat_map = _build_category_map(state_data)
+
+        wants = (state_data.get("wantsListData") or {}).get("wants") or []
+        for raw in wants:
+            project = _parse_want(raw, cat_map)
+            if not project.id or project.id in seen_in_run:
+                continue
+            seen_in_run.add(project.id)
+            all_projects.append(project)
+
+        if page_num < pages:
+            time.sleep(0.5)
+
+    return all_projects

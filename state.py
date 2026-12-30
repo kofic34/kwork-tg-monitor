@@ -1,9 +1,11 @@
 """
 Хранилище состояния монитора (data/seen_ids.json):
-- seen_ids: ID уже отправленных проектов с биржи
+- seen_ids: ID уже отправленных обычных проектов с биржи
+- seen_vip_ids: ID уже отправленных VIP-проектов от знакомых клиентов из лички
 - seen_inbox_mids: MID уже отправленных входящих личных сообщений
-- inbox_initialized: была ли уже первичная синхронизация входящих
-- paused: поставлена ли на паузу рассылка заказов с биржи (/stop -> True, /start -> False)
+- known_contacts: ники всех пользователей, с которыми открыта переписка в /inbox
+- inbox_initialized: была ли первичная синхронизация входящих
+- paused: поставлена ли на паузу основная рассылка заказов (/stop -> True, /start -> False)
 - last_update_id: последний обработанный update_id Telegram Bot API
 """
 
@@ -19,7 +21,9 @@ from config import MAX_SEEN_IDS, STATE_FILE
 @dataclass
 class BotState:
     seen_ids: list[int] = field(default_factory=list)
+    seen_vip_ids: list[int] = field(default_factory=list)
     seen_inbox_mids: list[int] = field(default_factory=list)
+    known_contacts: list[str] = field(default_factory=list)
     inbox_initialized: bool = False
     paused: bool = False
     last_update_id: int = 0
@@ -37,6 +41,17 @@ def _dedupe_tail(ids: list[int], limit: int) -> list[int]:
     return deduped[-limit:]
 
 
+def _dedupe_contacts(names: list[str], limit: int = 5000) -> list[str]:
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        clean = str(raw).strip().lower()
+        if clean and clean not in seen:
+            seen.add(clean)
+            deduped.append(clean)
+    return deduped[-limit:]
+
+
 def load_state(path: str = STATE_FILE) -> BotState:
     file_path = Path(path)
     if not file_path.exists():
@@ -45,10 +60,14 @@ def load_state(path: str = STATE_FILE) -> BotState:
     try:
         data = json.loads(file_path.read_text(encoding="utf-8"))
         seen_ids = [int(x) for x in data.get("seen_ids", [])]
+        seen_vip_ids = [int(x) for x in data.get("seen_vip_ids", [])]
         seen_inbox = [int(x) for x in data.get("seen_inbox_mids", [])]
+        known_contacts = _dedupe_contacts(data.get("known_contacts", []))
         return BotState(
             seen_ids=seen_ids,
+            seen_vip_ids=seen_vip_ids,
             seen_inbox_mids=seen_inbox,
+            known_contacts=known_contacts,
             inbox_initialized=bool(data.get("inbox_initialized", False)),
             paused=bool(data.get("paused", False)),
             last_update_id=int(data.get("last_update_id", 0)),
@@ -61,7 +80,9 @@ def load_state(path: str = STATE_FILE) -> BotState:
 def save_state(state: BotState, path: str = STATE_FILE) -> None:
     payload = {
         "seen_ids": _dedupe_tail(state.seen_ids, MAX_SEEN_IDS),
+        "seen_vip_ids": _dedupe_tail(state.seen_vip_ids, MAX_SEEN_IDS),
         "seen_inbox_mids": _dedupe_tail(state.seen_inbox_mids, MAX_SEEN_IDS),
+        "known_contacts": _dedupe_contacts(state.known_contacts),
         "inbox_initialized": state.inbox_initialized,
         "paused": state.paused,
         "last_update_id": state.last_update_id,
@@ -76,11 +97,13 @@ def save_state(state: BotState, path: str = STATE_FILE) -> None:
 
 def merge_states(remote: BotState, local: BotState) -> BotState:
     """
-    Объединяет удалённое и локальное состояние без потери ID или флага паузы.
+    Объединяет удалённое и локальное состояние без потери ID, контактов или флага паузы.
     """
     return BotState(
         seen_ids=_dedupe_tail(remote.seen_ids + local.seen_ids, MAX_SEEN_IDS),
+        seen_vip_ids=_dedupe_tail(remote.seen_vip_ids + local.seen_vip_ids, MAX_SEEN_IDS),
         seen_inbox_mids=_dedupe_tail(remote.seen_inbox_mids + local.seen_inbox_mids, MAX_SEEN_IDS),
+        known_contacts=_dedupe_contacts(remote.known_contacts + local.known_contacts),
         inbox_initialized=remote.inbox_initialized or local.inbox_initialized,
         paused=local.paused if local.last_update_id >= remote.last_update_id else remote.paused,
         last_update_id=max(remote.last_update_id, local.last_update_id),
@@ -88,7 +111,6 @@ def merge_states(remote: BotState, local: BotState) -> BotState:
     )
 
 
-# Обратная совместимость со старыми вызовами
 def load_seen_ids(path: str = STATE_FILE) -> tuple[list[int], bool]:
     st = load_state(path)
     return st.seen_ids, st.is_first_run

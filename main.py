@@ -2,8 +2,11 @@
 Точка входа для монитора Kwork -> Telegram:
 1. Новые заказы с биржи (вкладка «♥ Любимые») — со скриншотами, ценой, % найма и ссылкой.
 2. Входящие личные сообщения на Kwork (/inbox) — проверка каждую минуту, мгновенное уведомление в TG.
-3. Команды управления прямо в Telegram:
-   - /stop (или «стоп») — приостановить рассылку заказов с биржи (личные сообщения продолжают приходить);
+3. ⭐ VIP-радар знакомых клиентов — отслеживает все ники из открытой лички (/inbox) по ВСЕЙ бирже
+   (?c=all) и присылает их заказы отдельным ярко помеченным сообщением со ссылкой сразу в личку.
+   Работает независимо от /stop и фильтра рубрик!
+4. Команды управления прямо в Telegram:
+   - /stop (или «стоп») — приостановить обычную рассылку заказов (личные сообщения и VIP-радар работают);
    - /start (или «старт») — возобновить рассылку и сразу прислать 5 последних заказов;
    - /status (или «статус») — показать текущее состояние бота.
 """
@@ -25,8 +28,8 @@ from config import (
     START_SEND_LIMIT,
     TG_POLL_INTERVAL_SECONDS,
 )
-from kwork_inbox import fetch_incoming_messages
-from kwork_parser import KworkProject, fetch_matching_projects
+from kwork_inbox import fetch_inbox_snapshot
+from kwork_parser import KworkProject, fetch_all_projects, fetch_matching_projects
 from screenshotter import KworkScreenshotter, save_debug_slices
 from state import BotState, load_state, save_state
 from telegram_sender import (
@@ -50,6 +53,7 @@ def _send_projects_batch(
     chat_id: str,
     projects_to_send: list[KworkProject],
     state: BotState,
+    is_vip: bool = False,
 ) -> int:
     if not projects_to_send:
         return 0
@@ -61,15 +65,19 @@ def _send_projects_batch(
     with KworkScreenshotter() as shotter:
         for idx, project in enumerate(ordered):
             try:
-                logger.info("Снимаю скриншот проекта #%d: %s", project.id, project.title)
+                tag = "VIP-проекта" if is_vip else "проекта"
+                logger.info("Снимаю скриншот %s #%d: %s", tag, project.id, project.title)
                 slices = shotter.capture_project(project)
                 logger.info(
-                    "Отправляю проект #%d в Telegram (%d скрин.)",
+                    "Отправляю %s #%d в Telegram (%d скрин.)",
+                    tag,
                     project.id,
                     len(slices),
                 )
-                send_project_to_telegram(bot_token, chat_id, project, slices)
+                send_project_to_telegram(bot_token, chat_id, project, slices, is_vip=is_vip)
                 state.seen_ids.append(project.id)
+                if is_vip:
+                    state.seen_vip_ids.append(project.id)
                 sent_count += 1
                 if idx < len(ordered) - 1:
                     time.sleep(1.5)
@@ -77,6 +85,41 @@ def _send_projects_batch(
                 logger.exception("Ошибка при обработке проекта #%d: %s", project.id, exc)
 
     return sent_count
+
+
+def check_vip_projects(bot_token: str, chat_id: str, state: BotState) -> int:
+    """
+    Независимый VIP-радар: ищет на ВСЕЙ бирже (?c=all) заказы от пользователей,
+    с которыми уже есть открытая личка на Kwork. Работает даже при /stop!
+    """
+    contact_set = {u.strip().lower() for u in state.known_contacts if u.strip()}
+    if not contact_set:
+        return 0
+
+    all_projects = fetch_all_projects(pages=PAGES_TO_CHECK)
+    if not all_projects:
+        return 0
+
+    seen_vip_set = set(state.seen_vip_ids)
+    vip_matches = [
+        p
+        for p in all_projects
+        if p.buyer_username.strip().lower() in contact_set and p.id not in seen_vip_set
+    ]
+    if not vip_matches:
+        return 0
+
+    logger.info("⭐ Найдено %d новых заказов от знакомых клиентов из лички!", len(vip_matches))
+    sent = _send_projects_batch(
+        bot_token,
+        chat_id,
+        vip_matches[:MAX_SEND_PER_RUN],
+        state,
+        is_vip=True,
+    )
+    save_state(state)
+    logger.info("⭐ Отправлено VIP-заказов: %d", sent)
+    return sent
 
 
 def check_projects(
@@ -93,7 +136,6 @@ def check_projects(
     if force_latest_count is not None:
         to_send = projects[:force_latest_count]
         sent = _send_projects_batch(bot_token, chat_id, to_send, state)
-        # Помечаем все текущие просмотренными, чтобы сразу после /start не пришли дубли
         for p in projects:
             state.seen_ids.append(p.id)
         save_state(state)
@@ -122,10 +164,26 @@ def check_projects(
 
 def check_inbox(bot_token: str, chat_id: str, state: BotState) -> int:
     """
-    Проверяет входящие личные сообщения на Kwork (/inbox) и шлёт новые в Telegram.
-    Работает всегда (даже когда заказы с биржи поставлены на паузу через /stop).
+    Проверяет входящие личные сообщения на Kwork (/inbox), обновляет базу ников
+    открытых диалогов (known_contacts) и шлёт новые входящие сообщения в Telegram.
+    Работает всегда (даже при /stop).
     """
-    incoming = fetch_incoming_messages()
+    snapshot = fetch_inbox_snapshot()
+
+    # Обновляем базу ников из открытых диалогов для VIP-радара
+    contacts_changed = False
+    existing_contacts = set(state.known_contacts)
+    for username in sorted(snapshot.contact_usernames):
+        if username not in existing_contacts:
+            state.known_contacts.append(username)
+            existing_contacts.add(username)
+            contacts_changed = True
+
+    if contacts_changed:
+        logger.info("Обновлена база контактов из лички Kwork: всего %d ников", len(state.known_contacts))
+        save_state(state)
+
+    incoming = snapshot.incoming
     if not incoming:
         if not state.inbox_initialized:
             state.inbox_initialized = True
@@ -135,8 +193,6 @@ def check_inbox(bot_token: str, chat_id: str, state: BotState) -> int:
     seen_set = set(state.seen_inbox_mids)
 
     if not state.inbox_initialized:
-        # При первом запуске функции входящих: старые прочитанные помечаем как виденные,
-        # а если прямо сейчас есть непрочитанные — сразу отправляем их!
         to_send = [m for m in incoming if m.unread_count > 0]
         for m in incoming:
             if m.unread_count == 0:
@@ -184,13 +240,13 @@ def process_commands(bot_token: str, chat_id: str, state: BotState) -> bool:
         if cmd == "stop":
             state.paused = True
             save_state(state)
-            logger.info("Получена команда /stop — рассылка заказов приостановлена.")
+            logger.info("Получена команда /stop — обычная рассылка заказов приостановлена.")
             send_text_message(
                 bot_token,
                 chat_id,
-                "⏸ <b>Рассылка заказов с биржи остановлена.</b>\n"
-                "💬 Личные сообщения из чата Kwork продолжают приходить.\n\n"
-                "Чтобы снова включить заказы (и получить 5 последних), отправь /start",
+                "⏸ <b>Рассылка обычных заказов с биржи остановлена.</b>\n"
+                "💬 Личные сообщения из чата Kwork и ⭐ заказы от знакомых клиентов из лички продолжают приходить!\n\n"
+                "Чтобы снова включить обычные заказы (и получить 5 последних), отправь /start",
             )
         elif cmd == "start":
             state.paused = False
@@ -212,8 +268,9 @@ def process_commands(bot_token: str, chat_id: str, state: BotState) -> bool:
                 bot_token,
                 chat_id,
                 f"🤖 <b>Статус Kwork-бота:</b>\n\n"
-                f"📋 Заказы с биржи: {orders_status}\n"
-                f"💬 Личные сообщения Kwork: ✅ активны (каждую 1 мин)\n"
+                f"📋 Обычные заказы с биржи: {orders_status}\n"
+                f"⭐ Радар знакомых клиентов: ✅ активен всегда (контактов из лички: <b>{len(state.known_contacts)}</b>)\n"
+                f"💬 Личные сообщения Kwork: ✅ активны всегда (каждую 1 мин)\n"
                 f"📦 Отслежено проектов: {len(state.seen_ids)}",
             )
 
@@ -257,16 +314,15 @@ def run(
     register_bot_commands(bot_token)
     state = load_state()
     if state.last_update_id == 0:
-        # Один раз при самом первом старте с командами сдвигаем offset,
-        # чтобы не сработали старые сообщения до обновления бота.
         _, initial_uid = fetch_tg_commands(bot_token, chat_id, 0)
         if initial_uid > 0:
             state.last_update_id = initial_uid
             save_state(state)
     logger.info(
-        "Старт: seen_ids=%d, seen_inbox=%d, paused=%s, last_update_id=%d",
+        "Старт: seen_ids=%d, seen_vip=%d, contacts=%d, paused=%s, last_update_id=%d",
         len(state.seen_ids),
-        len(state.seen_inbox_mids),
+        len(state.seen_vip_ids),
+        len(state.known_contacts),
         state.paused,
         state.last_update_id,
     )
@@ -274,6 +330,7 @@ def run(
     if loop_minutes <= 0:
         restarted = process_commands(bot_token, chat_id, state)
         check_inbox(bot_token, chat_id, state)
+        check_vip_projects(bot_token, chat_id, state)
         if not state.paused and not restarted:
             check_projects(bot_token, chat_id, state)
         return 0
@@ -296,7 +353,7 @@ def run(
         except Exception as exc:
             logger.exception("Ошибка обработки команд Telegram: %s", exc)
 
-        # 2. Проверка входящих личных сообщений на Kwork (каждую минуту)
+        # 2. Проверка входящих личных сообщений и обновление списка контактов (каждую минуту)
         now = time.monotonic()
         if now >= next_inbox_at:
             try:
@@ -305,12 +362,17 @@ def run(
                 logger.exception("Ошибка проверки входящих сообщений Kwork: %s", exc)
             next_inbox_at = time.monotonic() + INBOX_CHECK_INTERVAL_SECONDS
 
-        # 3. Проверка новых заказов на бирже (каждые 2 минуты, если не на паузе)
+        # 3. Проверка биржи: сначала VIP-радар (всегда!), затем обычные заказы (если не /stop)
         now = time.monotonic()
         if now >= next_projects_at:
             cycle += 1
+            try:
+                check_vip_projects(bot_token, chat_id, state)
+            except Exception as exc:
+                logger.exception("Ошибка VIP-радара в цикле #%d: %s", cycle, exc)
+
             if state.paused:
-                logger.info("Цикл #%d: заказы на паузе (/stop), пропускаю биржу.", cycle)
+                logger.info("Цикл #%d: обычные заказы на паузе (/stop), VIP-радар отработал.", cycle)
             else:
                 logger.info("=== Цикл проверки биржи #%d ===", cycle)
                 try:
@@ -319,7 +381,7 @@ def run(
                     logger.exception("Ошибка в цикле биржи #%d: %s", cycle, exc)
             next_projects_at = time.monotonic() + interval_seconds
 
-        # 4. Спим короткими шагами по 5 сек, чтобы команды /stop и /start срабатывали почти мгновенно
+        # 4. Спим короткими шагами по 5 сек для быстрого отклика на /stop и /start
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break

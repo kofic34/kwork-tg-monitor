@@ -1,6 +1,8 @@
 """
 Парсер входящих личных сообщений (чата) на Kwork (https://kwork.ru/inbox).
-Извлекает диалоги из встроенного JSON window.chatList и возвращает входящие сообщения.
+Извлекает:
+1. Входящие сообщения (где последнее сообщение в диалоге пришло НЕ от нас).
+2. Список всех ников пользователей, с которыми уже открыта личка (для VIP-радара заказов).
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import requests
@@ -36,6 +38,12 @@ class InboxMessage:
     has_active_order: bool
     timestamp: int
     url: str
+
+
+@dataclass
+class InboxSnapshot:
+    incoming: list[InboxMessage] = field(default_factory=list)
+    contact_usernames: set[str] = field(default_factory=set)
 
 
 def _clean_text(raw: Any) -> str:
@@ -66,14 +74,15 @@ def _extract_chat_list(page_html: str) -> list[dict[str, Any]] | None:
         return None
 
 
-def fetch_incoming_messages(retries: int = 2) -> list[InboxMessage]:
+def fetch_inbox_snapshot(retries: int = 2) -> InboxSnapshot:
     """
-    Загружает https://kwork.ru/inbox с KWORK_COOKIE и возвращает список входящих
-    сообщений (где последнее сообщение в диалоге пришло НЕ от нас).
+    Загружает https://kwork.ru/inbox с KWORK_COOKIE и возвращает:
+    - incoming: входящие сообщения (последнее сообщение пришло от собеседника);
+    - contact_usernames: все ники пользователей (в нижнем регистре), с которыми открыт диалог.
     """
     kwork_cookie = os.environ.get("KWORK_COOKIE", "").strip()
     if not kwork_cookie:
-        return []
+        return InboxSnapshot()
 
     headers = {
         "User-Agent": USER_AGENT,
@@ -96,17 +105,30 @@ def fetch_incoming_messages(retries: int = 2) -> list[InboxMessage]:
             if attempt < retries:
                 time.sleep(2)
             else:
-                return []
+                return InboxSnapshot()
 
     chat_list = _extract_chat_list(page_html)
     if chat_list is None:
         logger.warning("На странице /inbox не найден window.chatList (возможно, истекла KWORK_COOKIE)")
-        return []
+        return InboxSnapshot()
 
     incoming: list[InboxMessage] = []
+    contacts: set[str] = set()
+
     for dialog in chat_list:
         if not isinstance(dialog, dict):
             continue
+        if dialog.get("is_support") or dialog.get("is_moderator"):
+            continue
+
+        username = str(dialog.get("username") or "").strip()
+        if not username:
+            continue
+
+        # Сохраняем контакт для VIP-радара (даже если последнее сообщение было от нас или чат в архиве)
+        if not dialog.get("blocked"):
+            contacts.add(username.lower())
+
         if dialog.get("is_archived") or dialog.get("blocked"):
             continue
 
@@ -117,10 +139,6 @@ def fetch_incoming_messages(retries: int = 2) -> list[InboxMessage]:
 
         # Игнорируем диалоги, где последнее сообщение отправили мы сами
         if not mid or (member_id and msg_from == member_id):
-            continue
-
-        username = str(dialog.get("username") or "").strip()
-        if not username:
             continue
 
         raw_text = last_msg.get("message") or dialog.get("message") or ""
@@ -145,6 +163,9 @@ def fetch_incoming_messages(retries: int = 2) -> list[InboxMessage]:
             )
         )
 
-    # Сортируем от старых к новым, чтобы в Telegram самые свежие были снизу
     incoming.sort(key=lambda m: (m.timestamp, m.mid))
-    return incoming
+    return InboxSnapshot(incoming=incoming, contact_usernames=contacts)
+
+
+def fetch_incoming_messages(retries: int = 2) -> list[InboxMessage]:
+    return fetch_inbox_snapshot(retries=retries).incoming

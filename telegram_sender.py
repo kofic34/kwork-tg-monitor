@@ -28,7 +28,7 @@ def _format_rub(amount: int) -> str:
     return f"{amount:,}".replace(",", " ") + " ₽"
 
 
-def build_caption(project: KworkProject, parts_count: int) -> str:
+def build_caption(project: KworkProject, parts_count: int, is_vip: bool = False) -> str:
     title = html_lib.escape(project.title)
     category = html_lib.escape(project.category_name)
     buyer = html_lib.escape(project.buyer_username)
@@ -37,20 +37,38 @@ def build_caption(project: KworkProject, parts_count: int) -> str:
     if project.possible_price_limit:
         price_line += f" (допустимый до {_format_rub(project.possible_price_limit)})"
 
-    parts_note = f"\n🖼 Скриншотов: {parts_count} шт." if parts_count > 1 else ""
+    parts_note = f"🖼 Скриншотов: {parts_count} шт." if parts_count > 1 else ""
 
-    lines = [
-        f"🆕 <b>{title}</b>",
-        "",
-        price_line,
-        f"📂 <b>Рубрика:</b> {category}",
-        f"👤 <b>Заказчик:</b> {buyer} — проектов: <b>{project.wants_count}</b>, нанято: <b>{project.hired_percent}%</b>",
-        f"📩 <b>Предложений:</b> {project.offers_count}" + (f" · ⏳ {html_lib.escape(project.time_left)}" if project.time_left else ""),
-    ]
-    if parts_note:
-        lines.append(parts_note.strip())
-    lines.append("")
-    lines.append(f'🔗 <a href="{project.url}">Открыть проект на Kwork</a>\n{project.url}')
+    if is_vip:
+        inbox_url = f"https://kwork.ru/inbox/{project.buyer_username}"
+        lines = [
+            "⭐🔥 <b>ЗНАКОМЫЙ КЛИЕНТ ВЫЛОЖИЛ ЗАКАЗ!</b> 🔥⭐",
+            "",
+            f"📌 <b>{title}</b>",
+            "",
+            f"🤝 <b>Из твоей лички:</b> <b>{buyer}</b> — проектов: <b>{project.wants_count}</b>, нанято: <b>{project.hired_percent}%</b>",
+            price_line,
+            f"📂 <b>Рубрика:</b> {category}",
+            f"📩 <b>Предложений:</b> {project.offers_count}" + (f" · ⏳ {html_lib.escape(project.time_left)}" if project.time_left else ""),
+        ]
+        if parts_note:
+            lines.append(parts_note)
+        lines.append("")
+        lines.append(f'💬 <a href="{inbox_url}">Написать сразу в личку</a>: {inbox_url}')
+        lines.append(f'🔗 <a href="{project.url}">Открыть заказ на бирже</a>: {project.url}')
+    else:
+        lines = [
+            f"🆕 <b>{title}</b>",
+            "",
+            price_line,
+            f"📂 <b>Рубрика:</b> {category}",
+            f"👤 <b>Заказчик:</b> {buyer} — проектов: <b>{project.wants_count}</b>, нанято: <b>{project.hired_percent}%</b>",
+            f"📩 <b>Предложений:</b> {project.offers_count}" + (f" · ⏳ {html_lib.escape(project.time_left)}" if project.time_left else ""),
+        ]
+        if parts_note:
+            lines.append(parts_note)
+        lines.append("")
+        lines.append(f'🔗 <a href="{project.url}">Открыть проект на Kwork</a>\n{project.url}')
 
     caption = "\n".join(lines)
     if len(caption) > MAX_CAPTION_LEN:
@@ -217,16 +235,18 @@ def send_project_to_telegram(
     chat_id: str,
     project: KworkProject,
     screenshots: list[bytes],
+    is_vip: bool = False,
 ) -> None:
     """
     Отправляет ОДИН проект отдельным сообщением (фото или медиагруппа, если скринов 2+).
+    Если is_vip=True — оформляет яркой пометкой «ЗНАКОМЫЙ КЛИЕНТ» + ссылкой в личку.
     """
     if not screenshots:
         raise ValueError("Список скриншотов пуст")
 
     # Telegram sendMediaGroup поддерживает максимум 10 изображений за раз
     images = screenshots[:10]
-    caption = build_caption(project, len(images))
+    caption = build_caption(project, len(images), is_vip=is_vip)
 
     if len(images) == 1:
         url = TELEGRAM_API_BASE.format(token=bot_token, method="sendPhoto")
