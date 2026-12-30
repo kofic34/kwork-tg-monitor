@@ -161,13 +161,18 @@ def send_inbox_message_to_telegram(
 
 def register_bot_commands(bot_token: str) -> None:
     """
-    Регистрирует кнопки меню команд (/start, /stop, /status) в Telegram.
+    Регистрирует кнопки меню команд в Telegram.
     """
     url = TELEGRAM_API_BASE.format(token=bot_token, method="setMyCommands")
     commands = [
         {"command": "start", "description": "Включить заказы и прислать 5 последних"},
-        {"command": "stop", "description": "Приостановить рассылку заказов с биржи"},
-        {"command": "status", "description": "Показать статус бота"},
+        {"command": "stop", "description": "Приостановить обычные заказы с биржи"},
+        {"command": "status", "description": "Показать статус бота и статистику"},
+        {"command": "ban_word", "description": "Добавить стоп-слово (напр. /ban_word бесплатно)"},
+        {"command": "ban_user", "description": "Забанить заказчика (напр. /ban_user ник)"},
+        {"command": "unban_word", "description": "Убрать стоп-слово из ЧС"},
+        {"command": "unban_user", "description": "Разбанить заказчика"},
+        {"command": "banlist", "description": "Показать чёрный список слов и заказчиков"},
     ]
     try:
         requests.post(url, data={"commands": json.dumps(commands, ensure_ascii=False)}, timeout=15)
@@ -179,11 +184,10 @@ def fetch_tg_commands(
     bot_token: str,
     allowed_chat_id: str,
     last_update_id: int,
-) -> tuple[list[str], int]:
+) -> tuple[list[tuple[str, str]], int]:
     """
-    Читает новые команды из Telegram (/start, /stop, /status, старт, стоп, статус)
-    только от владельца (allowed_chat_id).
-    Возвращает (список_нормализованных_команд, новый_last_update_id).
+    Читает новые команды из Telegram только от владельца (allowed_chat_id).
+    Возвращает (список (команда, аргумент), новый_last_update_id).
     """
     url = TELEGRAM_API_BASE.format(token=bot_token, method="getUpdates")
     params: dict[str, str | int] = {"timeout": 0, "limit": 50}
@@ -201,7 +205,7 @@ def fetch_tg_commands(
         logger.debug("Ошибка getUpdates: %s", exc)
         return [], last_update_id
 
-    commands: list[str] = []
+    commands: list[tuple[str, str]] = []
     new_last = last_update_id
 
     for upd in payload.get("result") or []:
@@ -214,18 +218,30 @@ def fetch_tg_commands(
         if chat_id != str(allowed_chat_id):
             continue
 
-        raw_text = str(msg.get("text") or "").strip().lower()
+        raw_text = str(msg.get("text") or "").strip()
         if not raw_text:
             continue
 
-        # Убираем суффикс @botname, если команда пришла как /start@bot
-        token = raw_text.split()[0].split("@")[0]
+        parts = raw_text.split(maxsplit=1)
+        token = parts[0].lower().split("@")[0]
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
         if token in ("/start", "старт", "start"):
-            commands.append("start")
+            commands.append(("start", arg))
         elif token in ("/stop", "стоп", "stop"):
-            commands.append("stop")
+            commands.append(("stop", arg))
         elif token in ("/status", "статус", "status"):
-            commands.append("status")
+            commands.append(("status", arg))
+        elif token in ("/ban_word", "/banword"):
+            commands.append(("ban_word", arg))
+        elif token in ("/unban_word", "/unbanword"):
+            commands.append(("unban_word", arg))
+        elif token in ("/ban_user", "/banuser"):
+            commands.append(("ban_user", arg))
+        elif token in ("/unban_user", "/unbanuser"):
+            commands.append(("unban_user", arg))
+        elif token in ("/banlist", "/bans", "чс"):
+            commands.append(("banlist", arg))
 
     return commands, new_last
 

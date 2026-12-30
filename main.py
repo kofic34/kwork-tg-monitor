@@ -14,8 +14,10 @@
 from __future__ import annotations
 
 import argparse
+import html as html_lib
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -87,6 +89,48 @@ def _send_projects_batch(
     return sent_count
 
 
+def _parse_user_arg(raw: str) -> list[str]:
+    """
+    Принимает ник, @ник, ссылку kwork.ru/user/<ник> или несколько через запятую/пробел.
+    """
+    items: list[str] = []
+    for chunk in re.split(r"[,;\s]+", raw.strip()):
+        token = chunk.strip()
+        if not token:
+            continue
+        m = re.search(r"kwork\.ru/(?:user|inbox)/([^/?#]+)", token, re.IGNORECASE)
+        if m:
+            token = m.group(1)
+        token = token.lstrip("@").lower()
+        if token and token not in items:
+            items.append(token)
+    return items
+
+
+def _parse_word_arg(raw: str) -> list[str]:
+    """
+    Принимает слово/фразу или несколько через запятую.
+    """
+    items: list[str] = []
+    for chunk in raw.split(","):
+        phrase = chunk.strip().lower()
+        if phrase and phrase not in items:
+            items.append(phrase)
+    return items
+
+
+def _is_project_banned(project: KworkProject, state: BotState, check_words: bool = True) -> bool:
+    buyer = project.buyer_username.strip().lower()
+    if buyer and buyer in set(state.banned_users):
+        return True
+    if check_words and state.banned_words:
+        haystack = f"{project.title}\n{project.description}".lower()
+        for word in state.banned_words:
+            if word and word in haystack:
+                return True
+    return False
+
+
 def check_vip_projects(bot_token: str, chat_id: str, state: BotState) -> int:
     """
     Независимый VIP-радар: ищет на ВСЕЙ бирже (?c=all) заказы от пользователей,
@@ -104,7 +148,9 @@ def check_vip_projects(bot_token: str, chat_id: str, state: BotState) -> int:
     vip_matches = [
         p
         for p in all_projects
-        if p.buyer_username.strip().lower() in contact_set and p.id not in seen_vip_set
+        if p.buyer_username.strip().lower() in contact_set
+        and p.id not in seen_vip_set
+        and not _is_project_banned(p, state, check_words=False)
     ]
     if not vip_matches:
         return 0
@@ -133,8 +179,13 @@ def check_projects(
         logger.info("Подходящих проектов не найдено.")
         return 0
 
+    filtered = [p for p in projects if not _is_project_banned(p, state, check_words=True)]
+    blocked_cnt = len(projects) - len(filtered)
+    if blocked_cnt:
+        logger.info("Отсеяно по чёрному списку (слова/заказчики): %d", blocked_cnt)
+
     if force_latest_count is not None:
-        to_send = projects[:force_latest_count]
+        to_send = filtered[:force_latest_count]
         sent = _send_projects_batch(bot_token, chat_id, to_send, state)
         for p in projects:
             state.seen_ids.append(p.id)
@@ -143,7 +194,7 @@ def check_projects(
         return sent
 
     seen_set = set(state.seen_ids)
-    new_projects = [p for p in projects if p.id not in seen_set]
+    new_projects = [p for p in filtered if p.id not in seen_set]
     logger.info("Новых подходящих проектов: %d", len(new_projects))
     if not new_projects:
         return 0
@@ -236,7 +287,7 @@ def process_commands(bot_token: str, chat_id: str, state: BotState) -> bool:
         return False
 
     restarted = False
-    for cmd in commands:
+    for cmd, arg in commands:
         if cmd == "stop":
             state.paused = True
             save_state(state)
@@ -262,6 +313,94 @@ def process_commands(bot_token: str, chat_id: str, state: BotState) -> bool:
             except Exception as exc:
                 logger.exception("Ошибка при отправке последних заказов по /start: %s", exc)
             restarted = True
+        elif cmd == "ban_word":
+            words = _parse_word_arg(arg)
+            if not words:
+                send_text_message(
+                    bot_token,
+                    chat_id,
+                    "ℹ️ Укажи стоп-слово или фразу после команды.\n"
+                    "Примеры:\n<code>/ban_word бесплатно</code>\n<code>/ban_word за отзыв, тестовое, перекуп</code>",
+                )
+                continue
+            added = []
+            for w in words:
+                if w not in state.banned_words:
+                    state.banned_words.append(w)
+                    added.append(w)
+            save_state(state)
+            if added:
+                added_txt = ", ".join(f"<code>{html_lib.escape(w)}</code>" for w in added)
+                send_text_message(bot_token, chat_id, f"🚫 Добавлено в стоп-слова: {added_txt}\nВсего стоп-слов: <b>{len(state.banned_words)}</b> (/banlist)")
+            else:
+                send_text_message(bot_token, chat_id, "ℹ️ Эти стоп-слова уже есть в чёрном списке (/banlist).")
+        elif cmd == "unban_word":
+            words = _parse_word_arg(arg)
+            if not words:
+                send_text_message(bot_token, chat_id, "ℹ️ Пример: <code>/unban_word бесплатно</code>")
+                continue
+            removed = [w for w in words if w in state.banned_words]
+            state.banned_words = [w for w in state.banned_words if w not in set(words)]
+            save_state(state)
+            if removed:
+                rem_txt = ", ".join(f"<code>{html_lib.escape(w)}</code>" for w in removed)
+                send_text_message(bot_token, chat_id, f"✅ Убрано из стоп-слов: {rem_txt}")
+            else:
+                send_text_message(bot_token, chat_id, "ℹ️ Таких слов не было в чёрном списке (/banlist).")
+        elif cmd == "ban_user":
+            users = _parse_user_arg(arg)
+            if not users:
+                send_text_message(
+                    bot_token,
+                    chat_id,
+                    "ℹ️ Укажи ник заказчика (или ссылку на его профиль).\n"
+                    "Пример: <code>/ban_user andreidmitriev17647</code>",
+                )
+                continue
+            added = []
+            for u in users:
+                if u not in state.banned_users:
+                    state.banned_users.append(u)
+                    added.append(u)
+            save_state(state)
+            if added:
+                added_txt = ", ".join(f"<code>{html_lib.escape(u)}</code>" for u in added)
+                send_text_message(bot_token, chat_id, f"🚫 Заказчик(и) добавлены в ЧС: {added_txt}\nВсего в ЧС: <b>{len(state.banned_users)}</b> (/banlist)")
+            else:
+                send_text_message(bot_token, chat_id, "ℹ️ Этот заказчик уже в чёрном списке (/banlist).")
+        elif cmd == "unban_user":
+            users = _parse_user_arg(arg)
+            if not users:
+                send_text_message(bot_token, chat_id, "ℹ️ Пример: <code>/unban_user andreidmitriev17647</code>")
+                continue
+            removed = [u for u in users if u in state.banned_users]
+            state.banned_users = [u for u in state.banned_users if u not in set(users)]
+            save_state(state)
+            if removed:
+                rem_txt = ", ".join(f"<code>{html_lib.escape(u)}</code>" for u in removed)
+                send_text_message(bot_token, chat_id, f"✅ Заказчик(и) убраны из ЧС: {rem_txt}")
+            else:
+                send_text_message(bot_token, chat_id, "ℹ️ Такого заказчика не было в ЧС (/banlist).")
+        elif cmd == "banlist":
+            words_str = (
+                ", ".join(f"<code>{html_lib.escape(w)}</code>" for w in state.banned_words)
+                if state.banned_words
+                else "<i>пусто</i>"
+            )
+            users_str = (
+                ", ".join(f"<code>{html_lib.escape(u)}</code>" for u in state.banned_users)
+                if state.banned_users
+                else "<i>пусто</i>"
+            )
+            send_text_message(
+                bot_token,
+                chat_id,
+                f"🚫 <b>Чёрный список:</b>\n\n"
+                f"🔤 <b>Стоп-слова ({len(state.banned_words)}):</b> {words_str}\n"
+                f"👤 <b>Заказчики ({len(state.banned_users)}):</b> {users_str}\n\n"
+                f"Добавить: <code>/ban_word фраза</code> или <code>/ban_user ник</code>\n"
+                f"Убрать: <code>/unban_word фраза</code> или <code>/unban_user ник</code>",
+            )
         elif cmd == "status":
             orders_status = "⏸ на паузе (/start чтобы включить)" if state.paused else "✅ активна (каждые 2 мин)"
             send_text_message(
@@ -271,6 +410,7 @@ def process_commands(bot_token: str, chat_id: str, state: BotState) -> bool:
                 f"📋 Обычные заказы с биржи: {orders_status}\n"
                 f"⭐ Радар знакомых клиентов: ✅ активен всегда (контактов из лички: <b>{len(state.known_contacts)}</b>)\n"
                 f"💬 Личные сообщения Kwork: ✅ активны всегда (каждую 1 мин)\n"
+                f"🚫 Чёрный список: <b>{len(state.banned_words)}</b> стоп-слов, <b>{len(state.banned_users)}</b> заказчиков (/banlist)\n"
                 f"📦 Отслежено проектов: {len(state.seen_ids)}",
             )
 
