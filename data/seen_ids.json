@@ -228,6 +228,7 @@
     413711803,
     413714785
   ],
+  "seen_email_uids": [],
   "known_contacts": [
     "alex02020202",
     "aliens999",
@@ -257,6 +258,7 @@
   "banned_words": [],
   "banned_users": [],
   "inbox_initialized": true,
+  "email_initialized": false,
   "paused": true,
   "last_update_id": 676856462
 }
